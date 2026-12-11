@@ -118,7 +118,13 @@ from .cache_audit import CacheAuditReport, audit_cache, load_audit_report
 from .compressor import register_compressor
 from .hashing import hash
 from .logger import Logger, PrintTime
-from .memory import MemorizedResult, Memory, expires_after, register_store_backend
+from .memory import (
+    MemorizedResult,
+    Memory,
+    WorkspaceInvalidatedError,
+    expires_after,
+    register_store_backend,
+)
 from .numpy_pickle import dump, load
 from .parallel import (
     Parallel,
@@ -134,6 +140,7 @@ __all__ = [
     # On-disk result caching
     "Memory",
     "MemorizedResult",
+    "WorkspaceInvalidatedError",
     "expires_after",
     # Read-only cache audit and optional repair
     "audit_cache",

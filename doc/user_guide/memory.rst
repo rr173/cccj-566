@@ -271,6 +271,49 @@ The output of the function call is then pickled and saved to a path formatted as
 
 Additional backends will be added in future joblib releases, including a planned SQL backend.
 
+Moving a cache to a new disk while it is being used
+---------------------------------------------------
+
+A cache directory may have to be moved to another disk, for instance when
+the disk hosting it is being retired.  Restarting the clients and copying the
+directory is not enough: :class:`MemorizedResult` references issued before
+the move keep pointing at the old location, and clients that are still
+running keep writing to the old disk.
+
+:meth:`Memory.relocate <joblib.Memory.relocate>` moves a cache online.  The
+cache is copied to the new location, a redirection is published on the old
+location and recorded in a per-user workspace registry, and every running
+``Memory``, ``MemorizedFunc`` and ``MemorizedResult`` object transparently
+keeps using the same results from the new disk::
+
+    >>> old_memory = Memory(old_location, verbose=0)      # doctest: +SKIP
+    >>> cached_func = old_memory.cache(func)              # doctest: +SKIP
+    >>> cached_func(1)                                    # doctest: +SKIP
+    >>> reference = cached_func.call_and_shelve(2)        # doctest: +SKIP
+    >>> new_store = old_memory.relocate(new_location)     # doctest: +SKIP
+
+After the call returns, the old disk can be removed.  A computation that was
+already running when the relocation happened still persists its result in
+the new store, so it can be found by later calls.  A new client configured
+with the old location follows the redirection (through the on-disk metadata
+while it is readable, and through the registry once the old disk is gone),
+while a client configured with the new location sees the same results.
+
+The target may already host another cache.  Workspaces are identified
+independently from the directory hosting them, so two caches that contain
+functions with the same fully-qualified name and the same arguments keep
+their own values and their own references: relocating one into the other's
+disk never mixes them, and clearing one does not affect the other.
+
+References are scoped to a cache generation.  :meth:`Memory.clear` and
+:meth:`MemorizedFunc.clear` increment that generation first, so a
+:class:`MemorizedResult` issued before the clear raises
+:class:`~joblib.memory.WorkspaceInvalidatedError` (a :class:`KeyError`
+subclass) afterwards, even if the same arguments are computed again.  A call
+that started before the clear still returns its own computed value, but the
+late value does not become a cache hit.
+
+
 Gotchas
 -------
 

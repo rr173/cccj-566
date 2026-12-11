@@ -23,8 +23,10 @@ import traceback
 import warnings
 import weakref
 
-from . import hashing
+from . import _relocation, hashing
 from ._store_backends import (
+    _BACKEND_RUNTIME,
+    _MEMORIES,
     CacheWarning,  # noqa
     FileSystemStoreBackend,
     StoreBackendBase,
@@ -161,6 +163,104 @@ _FUNCTION_HASHES = weakref.WeakKeyDictionary()
 
 
 ###############################################################################
+# Workspace identity
+###############################################################################
+class WorkspaceInvalidatedError(KeyError):
+    """Raised when a reference belongs to a cache generation that was cleared.
+
+    Subclassing :class:`KeyError` keeps it compatible with the historical
+    behavior of a missing cache item while making the reason explicit.
+    """
+
+    def __init__(self, message, workspace_id=None, generation=None):
+        super().__init__(message)
+        self.workspace_id = workspace_id
+        self.generation = generation
+
+
+class _WorkspaceState(object):
+    """Process-local view of the cache generation of a store."""
+
+    __slots__ = ("workspace_id", "generation", "relocation_id")
+
+    def __init__(self, workspace_id=None, generation=0, relocation_id=None):
+        self.workspace_id = workspace_id
+        self.generation = generation
+        self.relocation_id = relocation_id
+
+    def __eq__(self, other):
+        if not isinstance(other, _WorkspaceState):
+            return NotImplemented
+        return (
+            self.workspace_id == other.workspace_id
+            and self.generation == other.generation
+            and self.relocation_id == other.relocation_id
+        )
+
+    def __hash__(self):
+        return hash((self.workspace_id, self.generation, self.relocation_id))
+
+    def __repr__(self):
+        return (
+            "_WorkspaceState(workspace_id={!r}, generation={!r}, "
+            "relocation_id={!r})".format(
+                self.workspace_id, self.generation, self.relocation_id
+            )
+        )
+
+
+def _workspace_identity(store_backend):
+    """``(workspace_id, generation)`` for the workspace a backend represents.
+
+    This never mixes the generation of a workspace that shares a store with
+    the generation of the store's owner: the backend exposes its own
+    ``generation_snapshot``.
+    """
+    if store_backend is None:
+        return (None, 0)
+    state = _BACKEND_RUNTIME.get(store_backend) or {}
+    workspace_id = state.get("workspace_id")
+    snapshot = getattr(store_backend, "generation_snapshot", None)
+    generation = snapshot() if snapshot is not None else None
+    if generation is None:
+        generation = state.get("generation", 0)
+    if workspace_id is None:
+        info = _relocation.read_store_info(getattr(store_backend, "location", None))
+        if info:
+            workspace_id = info.get("workspace_id")
+    return (workspace_id, generation)
+
+
+def _workspace_ref_state(store_backend):
+    """Workspace identity a :class:`MemorizedResult` must record.
+
+    References carry the *identity* of the workspace, which never changes
+    when the cache is moved, and the current generation, which lets a later
+    clear invalidate them.
+    """
+    workspace_id, generation = _workspace_identity(store_backend)
+    state = _BACKEND_RUNTIME.get(store_backend) or {}
+    return _WorkspaceState(workspace_id, generation, state.get("relocation_id"))
+
+
+def _bump_workspace_generation(owner):
+    """Increment the persisted generation of the store used by ``owner``.
+
+    ``owner`` is a :class:`Memory` or a :class:`MemorizedFunc`.  The new
+    generation is published atomically in the store metadata and recorded in
+    the workspace registry, so that references held by other processes see
+    the invalidation too.
+    """
+    store_backend = getattr(owner, "store_backend", None)
+    if store_backend is None:
+        return None
+    bump = getattr(store_backend, "bump_generation", None)
+    if bump is None:
+        return None
+    return bump()
+
+
+###############################################################################
 # class `MemorizedResult`
 ###############################################################################
 class MemorizedResult(Logger):
@@ -200,6 +300,8 @@ class MemorizedResult(Logger):
         verbose=0,
         timestamp=None,
         metadata=None,
+        workspace=None,
+        generation=None,
     ):
         Logger.__init__(self)
         self._call_id = call_id
@@ -210,6 +312,24 @@ class MemorizedResult(Logger):
             backend_options=dict(mmap_mode=mmap_mode),
         )
         self.mmap_mode = mmap_mode
+        # References are scoped to the workspace that produced them and to the
+        # generation active at creation time.  Both are stored on disk, so a
+        # reference remains usable from a process that can only reach the
+        # new disk after an online relocation, and is explicitly rejected
+        # after the workspace has been cleared.
+        self._workspace = workspace
+        if self._workspace is None:
+            self._workspace = _workspace_ref_state(self.store_backend)
+        elif isinstance(self._workspace, _WorkspaceState):
+            self._workspace = _WorkspaceState(
+                self._workspace.workspace_id,
+                self._workspace.generation,
+                self._workspace.relocation_id,
+            )
+        else:
+            self._workspace = _WorkspaceState(*self._workspace)
+        if generation is not None:
+            self._workspace.generation = generation
 
         if metadata is not None:
             self.metadata = metadata
@@ -232,10 +352,105 @@ class MemorizedResult(Logger):
     def args_id(self):
         return self._call_id[1]
 
+    @property
+    def workspace_id(self):
+        """Identifier of the workspace this reference belongs to."""
+        return self._workspace.workspace_id
+
+    @property
+    def generation(self):
+        """Cache generation active when this reference was created."""
+        return self._workspace.generation
+
+    def _resolve_store_backend(self):
+        """Find the store currently hosting the reference's workspace.
+
+        After an online relocation the reference can be deserialized in a
+        process that only sees the new disk, so the location is resolved
+        lazily through the workspace registry (and the on-disk redirection
+        records) rather than pinned at creation time.
+        """
+        backend = self.store_backend
+        if backend is None or self._workspace.workspace_id is None:
+            return backend
+        location = getattr(backend, "location", None)
+        if not location:
+            return backend
+        target = _relocation.registry_lookup(self._workspace.workspace_id)
+        if target is None:
+            # No registry (for instance a process that only sees the new
+            # disk): the backend itself resolves relocations from the
+            # on-disk metadata when it loads the item.
+            return backend
+        if os.path.abspath(target) == os.path.abspath(location):
+            # Same store; make sure the backend knows the workspace identity
+            # (a reference can outlive the process that issued it).
+            self._adopt_workspace(backend, target)
+            return backend
+        new_backend = _store_backend_factory(
+            "local",
+            target,
+            verbose=self.verbose,
+            backend_options=dict(mmap_mode=self.mmap_mode),
+        )
+        self._adopt_workspace(new_backend, target)
+        self.store_backend = new_backend
+        return new_backend
+
+    def _adopt_workspace(self, backend, location):
+        """Make ``backend`` represent this reference's workspace."""
+        state = _BACKEND_RUNTIME.get(backend)
+        if state is None:
+            try:
+                state = backend._runtime()
+            except AttributeError:  # pragma: no cover - custom backends
+                return
+        state["workspace_id"] = self._workspace.workspace_id
+        info = _relocation.read_store_info(location)
+        owner = info.get("workspace_id") if info else None
+        if owner is not None and owner != self._workspace.workspace_id:
+            # The workspace shares this store with its owner: its results
+            # live under a workspace-specific prefix.
+            state["foreign"] = True
+            state["relocated"] = True
+        else:
+            state.pop("foreign", None)
+            state["relocated"] = False
+        refresh = getattr(backend, "_refresh_scope", None)
+        if refresh is not None:
+            refresh()
+
+    def _check_generation(self, backend):
+        if self._workspace.workspace_id is None:
+            return
+        snapshot = getattr(backend, "generation_snapshot", None)
+        if snapshot is not None:
+            current = snapshot()
+        else:
+            info = _relocation.read_store_info(getattr(backend, "location", None))
+            current = info.get("generation", 0) if info else None
+        if current is None:
+            return
+        if current != self._workspace.generation:
+            raise WorkspaceInvalidatedError(
+                "The cache entry referenced by this MemorizedResult was "
+                "invalidated when its workspace cache was cleared "
+                "(workspace {!r}, reference generation {}, current generation "
+                "{}).".format(
+                    self._workspace.workspace_id,
+                    self._workspace.generation,
+                    current,
+                ),
+                workspace_id=self._workspace.workspace_id,
+                generation=self._workspace.generation,
+            )
+
     def get(self):
         """Read value from cache and return it."""
+        backend = self._resolve_store_backend()
+        self._check_generation(backend)
         try:
-            return self.store_backend.load_item(
+            return backend.load_item(
                 self._call_id,
                 timestamp=self.timestamp,
                 metadata=self.metadata,
@@ -245,7 +460,7 @@ class MemorizedResult(Logger):
             new_exc = KeyError(
                 "Error while trying to load a MemorizedResult's value. "
                 "It seems that this folder is corrupted : {}".format(
-                    os.path.join(self.store_backend.location, *self._call_id)
+                    os.path.join(backend.location, *self._call_id)
                 )
             )
             raise new_exc from exc
@@ -787,6 +1002,10 @@ class MemorizedFunc(Logger):
         func_id = self.func_id
         if self._verbose > 0 and warn:
             self.warn(f"Clearing function cache identified by {func_id}")
+        # Bump the workspace generation first: any reference issued for an
+        # earlier generation becomes invalid even if the same arguments are
+        # computed again below.
+        _bump_workspace_generation(self)
         self.store_backend.clear_path(
             [
                 func_id,
@@ -828,15 +1047,43 @@ class MemorizedFunc(Logger):
     def _call(self, call_id, args, kwargs, shelving=False):
         # Return the output and the metadata
         self._before_call(args, kwargs)
+        token = self._workspace_token()
         start_time = time.time()
         output = self.func(*args, **kwargs)
-        return self._after_call(call_id, args, kwargs, shelving, output, start_time)
+        return self._after_call(
+            call_id, args, kwargs, shelving, output, start_time, token
+        )
+
+    def _workspace_token(self):
+        """Value identifying the state of the workspace at a point in time.
+
+        Used to detect that the workspace was cleared while a computation was
+        running.  It combines the workspace identity and generation and does
+        not depend on whether the results are stored flat or under a
+        workspace prefix.
+        """
+        return _workspace_identity(self.store_backend)
 
     def _before_call(self, args, kwargs):
         if self._verbose > 0:
             print(format_call(self.func, args, kwargs))
 
-    def _after_call(self, call_id, args, kwargs, shelving, output, start_time):
+    def _after_call(
+        self, call_id, args, kwargs, shelving, output, start_time, token=None
+    ):
+        # A clear performed concurrently with this computation must not let
+        # the late value become a cache hit.  ``_call`` records the workspace
+        # state observed before the computation; when it differs from the
+        # state found now, the result is still returned to the caller but is
+        # not persisted.
+        if token is not None and token != self._workspace_token():
+            duration = time.time() - start_time
+            if self._verbose > 0:
+                self._print_duration(duration)
+            metadata = {"duration": duration}
+            if shelving:
+                return NotMemorizedResult(output), metadata
+            return output, metadata
         self.store_backend.dump_item(call_id, output, verbose=self._verbose)
         duration = time.time() - start_time
         if self._verbose > 0:
@@ -908,6 +1155,7 @@ class MemorizedFunc(Logger):
             metadata=metadata,
             timestamp=self.timestamp,
             verbose=self._verbose - 1,
+            workspace=_workspace_ref_state(self.store_backend),
         )
 
     def _load_item(self, call_id, metadata=None):
@@ -952,9 +1200,12 @@ class AsyncMemorizedFunc(MemorizedFunc):
 
     async def _call(self, call_id, args, kwargs, shelving=False):
         self._before_call(args, kwargs)
+        token = self._workspace_token()
         start_time = time.time()
         output = await self.func(*args, **kwargs)
-        return self._after_call(call_id, args, kwargs, shelving, output, start_time)
+        return self._after_call(
+            call_id, args, kwargs, shelving, output, start_time, token
+        )
 
 
 ###############################################################################
@@ -1044,6 +1295,14 @@ class Memory(Logger):
                 compress=compress, mmap_mode=mmap_mode, **backend_options
             ),
         )
+        # ``self.location`` keeps the user-facing location (typically the base
+        # directory containing the 'joblib' store).  A relocation updates it.
+        self._location_is_str = isinstance(self.location, str)
+        if self.store_backend is not None:
+            try:
+                _MEMORIES.setdefault(self.store_backend, weakref.WeakSet()).add(self)
+            except TypeError:  # pragma: no cover - exotic backend instances
+                pass
 
     def cache(
         self,
@@ -1118,12 +1377,14 @@ class Memory(Logger):
         cls = AsyncMemorizedFunc if inspect.iscoroutinefunction(func) else MemorizedFunc
 
         # To reuse backend_options which is not an argument of MemorizedFunc
-        # we recreate the store_backend here
+        # we recreate the store_backend here.
         store_backend = self.store_backend
+        location = self.location
+        if isinstance(location, str):
+            location = os.path.join(location, "joblib")
+        if getattr(self, "_relocated", False):
+            location = store_backend.location
         if (verbose, mmap_mode) != (self._verbose, self.mmap_mode):
-            location = self.location
-            if isinstance(location, str):
-                location = os.path.join(location, "joblib")
             store_backend = _store_backend_factory(
                 self.backend,
                 location,
@@ -1135,7 +1396,7 @@ class Memory(Logger):
                 ),
             )
 
-        return cls(
+        memorized_func = cls(
             func,
             location=store_backend,
             ignore=ignore,
@@ -1145,12 +1406,15 @@ class Memory(Logger):
             timestamp=self.timestamp,
             cache_validation_callback=cache_validation_callback,
         )
+        return memorized_func
 
     def clear(self, warn=True):
         """Erase the complete cache directory."""
         if warn:
             self.warn("Flushing completely the cache")
         if self.store_backend is not None:
+            # Invalidate references first, then erase the results.
+            _bump_workspace_generation(self)
             self.store_backend.clear()
 
             # As the cache is completely clear, make sure the _FUNCTION_HASHES
@@ -1158,6 +1422,70 @@ class Memory(Logger):
             # table, results cached after this clear will be have cache miss
             # as the function code is not re-written.
             _FUNCTION_HASHES.clear()
+
+    def relocate(self, location):
+        """Move the cache to ``location`` while it is being used.
+
+        This is intended for operations on a feature-computing service: when
+        the disk hosting a cache has to be retired, its cache can be moved to
+        a new disk without stopping the clients that read and write it.
+
+        After a successful relocation:
+
+        * the cache is physically copied to ``location`` and the old
+          directory publishes a redirection, so new clients that are still
+          configured with the old path find the new one;
+        * already running clients (``Memory``, ``MemorizedFunc`` and
+          :class:`MemorizedResult` objects) transparently keep hitting the
+          same results, now read from the new disk;
+        * the disk holding the old directory can be removed immediately: no
+          operation reads it any more, and a computation that started before
+          the relocation still persists its value in the new store.
+
+        ``location`` may be a directory that already hosts the cache of a
+        different workspace: both workspaces keep their own identity, their
+        own results and their own references.  Clearing one does not affect
+        the other.
+
+        Parameters
+        ----------
+        location: str or os.PathLike
+            New base location for this cache (the same kind of path as the
+            one given to :class:`Memory`).
+
+        Returns
+        -------
+        new_location: str
+            The path of the store that now hosts this cache.  It is the
+            store's own directory (i.e. the ``joblib`` subdirectory when a
+            plain string location was used).
+        """
+        if self.store_backend is None:
+            raise ValueError("Cannot relocate a Memory without a cache")
+        if location is None:
+            raise ValueError("relocate() requires a target location")
+        if not isinstance(self.store_backend, FileSystemStoreBackend):
+            raise NotImplementedError(
+                "Online relocation is only supported by the local file "
+                "system store backend"
+            )
+        target = os.fspath(location)
+        if isinstance(location, str):
+            # Mirror how ``Memory.__init__`` interprets a location: a plain
+            # string points at the parent of the store, a path-like object at
+            # the store itself.
+            target = os.path.join(target, "joblib")
+        new_location = self.store_backend.relocate(target)
+        self._on_store_relocated(new_location)
+        return new_location
+
+    def _on_store_relocated(self, location):
+        """Update this ``Memory`` after its cache moved (called by the backend)."""
+        self._relocated = True
+        if self._location_is_str:
+            self.location = os.path.dirname(location)
+        else:
+            self.location = location
 
     def reduce_size(self, bytes_limit=None, items_limit=None, age_limit=None):
         """Remove cache elements to make the cache fit its limits.

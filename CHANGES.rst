@@ -8,6 +8,21 @@ In Development
    This version changes the way functions defined in jupyter notebook are hashed.
    This invalidates existing cache and will automatically clear them in these cases.
 
+- Add ``Memory.relocate``, an opt-in online relocation of a synchronous
+  ``Memory`` cache to another disk.  The cache is copied to the new location
+  and the old location publishes a redirection (also recorded in a per-user
+  workspace registry), so already running ``Memory`` / ``MemorizedFunc`` /
+  ``MemorizedResult`` objects keep hitting the same results from the new disk
+  and the old disk can be removed immediately after the call.  A computation
+  that started before the relocation still persists its result in the new
+  store.  Workspaces are identified independently from the directory hosting
+  them, so a cache relocated into a disk that already hosts another cache
+  never mixes results or references with it.  ``Memory.clear`` and
+  ``MemorizedFunc.clear`` now invalidate the ``MemorizedResult`` references
+  issued before them (raising ``WorkspaceInvalidatedError``, a ``KeyError``
+  subclass), while calls that started before the clear still return their own
+  value without turning it into a cache hit.
+
 - Keep prefetched batches local to each call to ``Parallel``, so callbacks
   from an interrupted call cannot dispatch batches on a later call.
   https://github.com/joblib/joblib/pull/1967

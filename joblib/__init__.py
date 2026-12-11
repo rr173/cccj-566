@@ -114,6 +114,7 @@ import os
 from ._cloudpickle_wrapper import wrap_non_picklable_objects
 from ._parallel_backends import ParallelBackendBase
 from ._store_backends import StoreBackendBase
+from .cache_audit import CacheAuditReport, audit_cache, load_audit_report
 from .compressor import register_compressor
 from .hashing import hash
 from .logger import Logger, PrintTime
@@ -134,6 +135,10 @@ __all__ = [
     "Memory",
     "MemorizedResult",
     "expires_after",
+    # Read-only cache audit and optional repair
+    "audit_cache",
+    "CacheAuditReport",
+    "load_audit_report",
     # Parallel code execution
     "Parallel",
     "delayed",

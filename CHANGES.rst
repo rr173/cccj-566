@@ -64,6 +64,18 @@ In Development
   calls can reuse its cached result.
   https://github.com/joblib/joblib/pull/1897
 
+- Add ``joblib.audit_cache``, a read-only audit of a ``Memory`` cache directory.
+  It classifies every result as healthy, corrupt, missing companions or
+  undetermined, reports the compression format detected from the actual bytes,
+  the byte ranges involved and a short metadata summary, and diagnoses
+  truncated compressed streams, checksum failures, pickles that end before
+  their object boundary and trailing bytes with a locatable input offset.
+  Each result is reopened by an independent, bounded-memory process so one bad
+  result never prevents the others from being audited or read.  An optional
+  ``repair_to`` argument copies only healthy results into a new cache root with
+  an index of the healthy results, publishing nothing unless the new cache and
+  the report can both be read back.
+
 - ``FileSystemStoreBackend`` (and hence ``Memory``) now stores its items using the format
   "abc/defghijklmnopqrstuvwxyzabcdef/output.pkl" instead of
   "abcdefghijklmnopqrstuvwxyzabcdef/output.pkl" in order to limit the number

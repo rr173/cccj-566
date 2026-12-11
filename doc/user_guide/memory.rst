@@ -594,3 +594,35 @@ Helper Reference
 ~~~~~~~~~~~~~~~~
 
 .. autofunction:: joblib.expires_after
+
+
+Auditing and repairing a cache directory
+----------------------------------------
+
+A cache may contain results that were truncated by a crash, copied
+incompletely, or damaged on disk.  :func:`joblib.audit_cache` scans a cache
+directory read-only and classifies every result as ``healthy``, ``corrupt``,
+``missing_companions`` or ``undetermined``.  Each ``output.pkl`` is reopened in
+a fresh process with bounded memory, and the report records the compression
+format detected from the actual bytes, the byte ranges involved and a short
+metadata summary.  A single bad result never prevents the other results from
+being audited or loaded::
+
+    >>> from joblib import audit_cache
+    >>> report = audit_cache(location, report_path='audit.json')
+    >>> report.summary                                # doctest: +SKIP
+    {'healthy': 8, 'corrupt': 2, 'missing_companions': 0,
+     'undetermined': 0, 'total': 10}
+    >>> [entry['reason'] for entry in report.entries
+    ...  if entry['category'] == 'corrupt']         # doctest: +SKIP
+    ['compressed_stream_truncated', 'decompression_checksum_failed']
+
+Pass ``repair_to`` to additionally copy the healthy results into a new cache
+root, together with an index that lists only those results.  The original
+cache is left untouched, and nothing is published unless the new cache and
+the report can both be read back completely.
+
+.. autofunction:: joblib.audit_cache
+
+.. autoclass:: joblib.CacheAuditReport
+    :members: load, summary, categories, entries, result_ids, entry
